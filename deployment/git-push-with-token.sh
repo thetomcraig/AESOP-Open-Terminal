@@ -17,13 +17,14 @@ set -euo pipefail
 
 # Configuration (override with environment variables if needed)
 APP_ID="${GITHUB_APP_ID:-5895344}"
-INSTALLATION_ID="${GITHUB_INSTALLATION_ID:-185182264}"
+# Installation ID is looked up per repo; set GITHUB_INSTALLATION_ID to force one.
+INSTALLATION_ID="${GITHUB_INSTALLATION_ID:-}"
 # Inside the AESOP container, secrets are mounted at /run/secrets/
 PRIVATE_KEY_PATH="${GITHUB_APP_KEY_PATH:-/run/secrets/github_app_private_key}"
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
-echo "git-push-with-token v2 (auto-detects branch and repo)"
+echo "git-push-with-token v4 (auto-detects branch, repo and installation)"
 
 # --- Checks -----------------------------------------------------------------
 
@@ -65,7 +66,7 @@ echo "Pushing branch '${BRANCH}' to ${REPO}"
 # --- Get an installation token (never printed) ------------------------------
 
 TOKEN=$(APP_ID="$APP_ID" INSTALLATION_ID="$INSTALLATION_ID" \
-        PRIVATE_KEY_PATH="$PRIVATE_KEY_PATH" python3 - <<'PY'
+        REPO_PATH="${REPO#*/}" PRIVATE_KEY_PATH="$PRIVATE_KEY_PATH" python3 - <<'PY'
 import json, os, pathlib, sys, time, urllib.error, urllib.request
 
 try:
@@ -73,31 +74,92 @@ try:
 except ImportError:
     sys.exit("PyJWT is not installed (pip install pyjwt cryptography)")
 
-private_key = pathlib.Path(os.environ["PRIVATE_KEY_PATH"]).read_text()
+import base64, hashlib
+from cryptography.hazmat.primitives import serialization
+
+key_path = os.environ["PRIVATE_KEY_PATH"]
+private_key = pathlib.Path(key_path).read_text()
+app_id = os.environ["APP_ID"].strip()
+
+# Fingerprint of the key's public half, in the same SHA256 form GitHub shows
+# under the app's "Private keys" section. Safe to print; it is not the key.
+try:
+    pub = serialization.load_pem_private_key(
+        private_key.encode(), password=None).public_key()
+    der = pub.public_bytes(serialization.Encoding.DER,
+                           serialization.PublicFormat.SubjectPublicKeyInfo)
+    fingerprint = "SHA256:" + base64.b64encode(
+        hashlib.sha256(der).digest()).decode()
+except Exception as e:
+    sys.exit(f"Private key at {key_path} could not be read as a PEM RSA key: {e}")
+
 now = int(time.time())
 app_jwt = jwt.encode(
-    {"iat": now - 60, "exp": now + 9 * 60, "iss": os.environ["APP_ID"]},
+    {"iat": now - 60, "exp": now + 9 * 60, "iss": app_id},
     private_key,
     algorithm="RS256",
 )
+if isinstance(app_jwt, bytes):          # PyJWT < 2.0 returns bytes
+    app_jwt = app_jwt.decode()
 
-req = urllib.request.Request(
-    f"https://api.github.com/app/installations/{os.environ['INSTALLATION_ID']}/access_tokens",
-    method="POST",
-    headers={
+def diagnostics():
+    return (f"  app id:          {app_id}\n"
+            f"  key file:        {key_path}\n"
+            f"  key fingerprint: {fingerprint}\n"
+            f"  repo:            {os.environ['REPO_PATH']}\n"
+            f"  installation:    {os.environ.get('INSTALLATION_ID') or '(look up)'}\n"
+            f"  local UTC time:  {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())}\n"
+            f"  PyJWT version:   {jwt.__version__}")
+
+class APIError(Exception):
+    pass
+
+def call(step, url, method="GET"):
+    req = urllib.request.Request(url, method=method, headers={
         "Authorization": f"Bearer {app_jwt}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
-    },
-)
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")
+        if e.code == 404 and step == "lookup":
+            raise
+        raise APIError(f"GitHub API error during {step} "
+                       f"({method} {url}): HTTP {e.code}: {body}") from None
+
+repo_path = os.environ["REPO_PATH"]          # owner/name
+installation_id = os.environ.get("INSTALLATION_ID", "")
 
 try:
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        print(json.load(resp)["token"])
-except urllib.error.HTTPError as e:
-    sys.exit(f"GitHub API error {e.code}: {e.read().decode(errors='replace')}")
+    if not installation_id:
+        # Find the installation that covers this repo (repos under
+        # different owners belong to different installations).
+        try:
+            installation_id = call("lookup",
+                f"https://api.github.com/repos/{repo_path}/installation")["id"]
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                sys.exit(f"The GitHub App is not installed on {repo_path}, "
+                         "or that repo is not in its selected repositories.")
+            raise
+        print(f"Using installation {installation_id} for {repo_path}",
+              file=sys.stderr)
+
+    tok = call("token request",
+               f"https://api.github.com/app/installations/{installation_id}"
+               f"/access_tokens", method="POST")
+    perms = tok.get("permissions", {})
+    if perms.get("contents") != "write":
+        print(f"WARNING: token has contents={perms.get('contents')!r}, "
+              "pushing needs 'write'", file=sys.stderr)
+    print(tok["token"])
+except APIError as e:
+    sys.exit(f"{e}\n{diagnostics()}")
 except (urllib.error.URLError, KeyError, ValueError) as e:
-    sys.exit(f"Could not get installation token: {e}")
+    sys.exit(f"Could not get installation token: {e}\n{diagnostics()}")
 PY
 ) || fail "Token generation failed (see message above)."
 
