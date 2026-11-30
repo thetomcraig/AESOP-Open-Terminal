@@ -15,7 +15,6 @@
 
 set -euo pipefail
 
-
 # Configuration (override with environment variables if needed)
 APP_ID="${GITHUB_APP_ID:-5895344}"
 INSTALLATION_ID="${GITHUB_INSTALLATION_ID:-185182264}"
@@ -23,6 +22,8 @@ INSTALLATION_ID="${GITHUB_INSTALLATION_ID:-185182264}"
 PRIVATE_KEY_PATH="${GITHUB_APP_KEY_PATH:-/run/secrets/github_app_private_key}"
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
+
+echo "git-push-with-token v2 (auto-detects branch and repo)"
 
 # --- Checks -----------------------------------------------------------------
 
