@@ -1,68 +1,125 @@
 #!/bin/bash
-# deployment/git-push-with-app.sh
-# Usage: ./git-push-with-app.sh <branch_name> <repo_name>
-# Example: ./git-push-with-app.sh main aesop-bot/my-repo
+# /open-terminal/git-push-with-token.sh
+#
+# Pushes a branch to GitHub using a GitHub App installation token, then
+# shows the commit the remote branch now points at.
+#
+# Run from inside the repository.
+#
+# Usage: git-push-with-token.sh [branch] [repo]
+#   branch  defaults to the current branch
+#   repo    defaults to the 'origin' remote, as host/owner/name
+#           (e.g. github.com/thetomcraig/HERON)
+#
+# Requires: git 2.31+, python3 with PyJWT
 
-set -e
+set -euo pipefail
 
-# Configuration (Update these values or export them as environment variables)
-APP_ID="5895344"
-
+# Configuration (override with environment variables if needed)
+APP_ID="${GITHUB_APP_ID:-5895344}"
+INSTALLATION_ID="${GITHUB_INSTALLATION_ID:-185182264}"
 # Inside the AESOP container, secrets are mounted at /run/secrets/
-PRIVATE_KEY_PATH="/run/secrets/github_app_private_key"
+PRIVATE_KEY_PATH="${GITHUB_APP_KEY_PATH:-/run/secrets/github_app_private_key}"
 
-# Validate arguments
-if [ "$#" -ne 2 ]; then
-    echo "Usage: $0 <branch_name> <repo_name>" >&2
-    exit 1
+fail() { echo "ERROR: $*" >&2; exit 1; }
+
+# --- Checks -----------------------------------------------------------------
+
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    || fail "Not inside a git repository. cd into the repository first."
+
+[ -f "$PRIVATE_KEY_PATH" ] \
+    || fail "GitHub App private key not found at $PRIVATE_KEY_PATH"
+
+# --- Work out branch and repo ----------------------------------------------
+
+BRANCH="${1:-$(git branch --show-current)}"
+[ -n "$BRANCH" ] || fail "Detached HEAD. Pass the branch name as the first argument."
+
+git show-ref --verify --quiet "refs/heads/$BRANCH" \
+    || fail "Local branch '$BRANCH' does not exist."
+
+if [ -n "${2:-}" ]; then
+    REPO="$2"
+else
+    ORIGIN_URL=$(git remote get-url origin 2>/dev/null) \
+        || fail "No 'origin' remote configured."
+    # Normalise any URL style to host/owner/name:
+    #   https://github.com/o/r.git, https://user@github.com/o/r,
+    #   git@github.com:o/r.git, ssh://git@github.com/o/r.git
+    REPO=$(printf '%s' "$ORIGIN_URL" | sed -E \
+        -e 's|^https?://([^@/]+@)?||' \
+        -e 's|^ssh://([^@/]+@)?||' \
+        -e 's|^[^@/]+@([^:]+):|\1/|' \
+        -e 's|\.git$||' \
+        -e 's|/$||')
 fi
 
-BRANCH_NAME="$1"
-REPO_NAME="$2"
+HOST="${REPO%%/*}"
+URL="https://${REPO}.git"
 
-# Generate JWT using Python (PyJWT)
-# Note: We do not echo the JWT or Token to stdout for security compliance [1]
-TOKEN=$(python3 - <<EOF
-import jwt, time, pathlib, subprocess, json, sys
+echo "Pushing branch '${BRANCH}' to ${REPO}"
 
-private_key = pathlib.Path("$PRIVATE_KEY_PATH").read_text()
-now = int(time.time())
+# --- Get an installation token (never printed) ------------------------------
 
-payload = {
-    "iat": now - 60,
-    "exp": now + (10 * 60),
-    "iss": "$APP_ID"
-}
-
-jwt_token = jwt.encode(payload, private_key, algorithm="RS256")
-
-result = subprocess.run(
-    [
-        "curl", "-sS", "-X", "POST",
-        "-H", f"Authorization: Bearer {jwt_token}",
-        "-H", "Accept: application/vnd.github+json",
-        "-H", "X-GitHub-Api-Version: 2022-11-28",
-        "https://api.github.com/app/installations/185182264/access_tokens"
-    ],
-    capture_output=True,
-    text=True
-)
-
-if result.returncode != 0:
-    print(f"Curl failed: {result.stderr}", file=sys.stderr)
-    sys.exit(1)
+TOKEN=$(APP_ID="$APP_ID" INSTALLATION_ID="$INSTALLATION_ID" \
+        PRIVATE_KEY_PATH="$PRIVATE_KEY_PATH" python3 - <<'PY'
+import json, os, pathlib, sys, time, urllib.error, urllib.request
 
 try:
-    response = json.loads(result.stdout)
-    installation_token = response["token"]
-except (json.JSONDecodeError, KeyError):
-    print(f"GitHub API error: {result.stdout}", file=sys.stderr)
-    sys.exit(1)
+    import jwt
+except ImportError:
+    sys.exit("PyJWT is not installed (pip install pyjwt cryptography)")
 
-print(installation_token)
-EOF
+private_key = pathlib.Path(os.environ["PRIVATE_KEY_PATH"]).read_text()
+now = int(time.time())
+app_jwt = jwt.encode(
+    {"iat": now - 60, "exp": now + 9 * 60, "iss": os.environ["APP_ID"]},
+    private_key,
+    algorithm="RS256",
 )
 
-# Execute git push with token embedded in URL
-# This avoids exposing the token in shell history or logs [2]
-git push https://x-access-token:${TOKEN}@${REPO_NAME}.git ${BRANCH_NAME}
+req = urllib.request.Request(
+    f"https://api.github.com/app/installations/{os.environ['INSTALLATION_ID']}/access_tokens",
+    method="POST",
+    headers={
+        "Authorization": f"Bearer {app_jwt}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    },
+)
+
+try:
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        print(json.load(resp)["token"])
+except urllib.error.HTTPError as e:
+    sys.exit(f"GitHub API error {e.code}: {e.read().decode(errors='replace')}")
+except (urllib.error.URLError, KeyError, ValueError) as e:
+    sys.exit(f"Could not get installation token: {e}")
+PY
+) || fail "Token generation failed (see message above)."
+
+# --- Authenticate git via a header, so the token never appears in URLs,
+#     error messages, or the process list ------------------------------------
+
+AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+unset TOKEN
+
+export GIT_CONFIG_COUNT=1
+export GIT_CONFIG_KEY_0="http.https://${HOST}/.extraheader"
+export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH}"
+export GIT_TERMINAL_PROMPT=0
+export PUSH_VIA_SCRIPT=1   # lets an optional pre-push hook allow this push
+
+# --- Push -------------------------------------------------------------------
+
+git push "$URL" "refs/heads/${BRANCH}:refs/heads/${BRANCH}" \
+    || fail "git push failed (see message above)."
+
+# --- Verify: update origin/<branch> and show where it now points ------------
+
+git fetch --quiet "$URL" "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" \
+    || fail "Push succeeded, but fetching the remote branch to verify failed."
+
+echo "Remote '${BRANCH}' is now at:"
+git log -1 --oneline "origin/${BRANCH}"
